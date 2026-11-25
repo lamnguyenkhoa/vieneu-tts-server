@@ -8,7 +8,7 @@ It exposes an OpenAI-style `/v1/audio/speech` endpoint, following `tts-api.txt`.
 ```sh
 uv sync
 cp .env.example .env      # optional: set TTS_API_KEY, HOST, PORT...
-uv run python -m app.main # http://127.0.0.1:8000
+uv run python -m app.main # http://127.0.0.1:8122
 ```
 
 The model weights download from Hugging Face on the first start. The server can run the model on the GPU (PyTorch/CUDA) or the CPU (ONNX Runtime). `TTS_DEFAULT_DEVICE` (auto, gpu or cpu) picks the device loaded at startup. A request can ask for the other device with `"device": "gpu"` or `"device": "cpu"`; that model loads on its first use and then stays loaded (`TTS_PRELOAD_ALL=1` loads both at startup).
@@ -57,7 +57,7 @@ Blank `input` (only spaces) returns empty audio rather than an error.
 If you leave out `voice`, the server uses the default voice (`TTS_DEFAULT_VOICE`, or the model's own default). The server does not rewrite numbers, dates or times as words, so write them out (for example "mười giờ" instead of "10:00").
 
 ```sh
-curl -X POST http://127.0.0.1:8000/v1/audio/speech \
+curl -X POST http://127.0.0.1:8122/v1/audio/speech \
   -H "Authorization: Bearer $TTS_API_KEY" -H "Content-Type: application/json" \
   -d '{"model":"vieneu-v3-turbo","voice":"Mai Anh","input":"Xin chào, đây là thông báo thử.","response_format":"wav"}' \
   --output out.wav

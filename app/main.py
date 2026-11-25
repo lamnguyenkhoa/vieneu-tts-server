@@ -1087,7 +1087,7 @@ def main() -> None:
     import uvicorn
 
     host = os.environ.get("HOST") or "127.0.0.1"
-    port = _env_int("PORT", 8000)
+    port = _env_int("PORT", 8122)
     if host not in ("127.0.0.1", "localhost", "::1") and not os.environ.get("TTS_API_KEY"):
         log.warning("listening on %s:%d without TTS_API_KEY: the API is open to anyone on the network",
                     host, port)
