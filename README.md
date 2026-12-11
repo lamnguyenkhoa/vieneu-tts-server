@@ -13,6 +13,41 @@ uv run python -m app.main # http://127.0.0.1:8122
 
 The model weights download from Hugging Face on the first start. The server can run the model on the GPU (PyTorch/CUDA) or the CPU (ONNX Runtime). `TTS_DEFAULT_DEVICE` (auto, gpu or cpu) picks the device loaded at startup. A request can ask for the other device with `"device": "gpu"` or `"device": "cpu"`; that model loads on its first use and then stays loaded (`TTS_PRELOAD_ALL=1` loads both at startup).
 
+### Machines without internet (Windows x64)
+
+On a Windows x64 machine **with** internet, in the project folder:
+
+```powershell
+powershell -ExecutionPolicy ByPass -File packaging\make-offline-bundle.ps1             # add -IncludeData to bring data\ along
+```
+
+This writes `dist\vieneu-tts-server-offline.zip` (several GB). It contains a portable
+Python with every package from `uv.lock` already installed (CUDA 12.8 PyTorch included),
+the Hugging Face models in `hf-cache\`, `app\`, and a `run-vieneu-tts-server.bat` that
+runs them in offline mode. The first build downloads about 8 GB; models are kept in
+`dist\hf-staging\` for later builds. `-IncludeData` also copies `data\` (cloned voices,
+LoRA sessions and trained LoRA voices); `-NoZip` skips the zip and leaves the folder.
+
+On the target (Windows 10/11 or Windows Server 2016+, x64), which needs no uv, Python or
+internet:
+
+1. Unzip to a folder the server's account can write to, e.g. `C:\vieneu-tts-server`
+   (not `C:\Program Files`: the server writes `data\` there).
+2. Optional: copy `.env.example` to `.env` and edit it (`HOST=0.0.0.0` to serve the
+   network, then also set `TTS_API_KEY`).
+3. Double-click `run-vieneu-tts-server.bat`.
+
+GPU: install an NVIDIA driver that supports CUDA 12.8 (R570 or newer; RTX 50xx needs
+it anyway). The CUDA libraries come with the bundle. Without a usable GPU,
+`TTS_DEFAULT_DEVICE=auto` runs on the CPU (ONNX). Uploads in formats other than
+WAV/FLAC/OGG/MP3 are decoded by the bundled ffmpeg. AI-assisted LoRA voices still need
+the phostt STT server at `TTS_STT_URL`; it has its own offline bundle.
+
+If the zip came from a network share or download and Windows blocks the bat, run
+`Get-ChildItem -Recurse C:\vieneu-tts-server | Unblock-File`.
+
+To update, rebuild and replace the folder, keeping `.env` and `data\`.
+
 ## API
 
 Requests need `Authorization: Bearer <TTS_API_KEY>` when `TTS_API_KEY` is set.
