@@ -5,6 +5,18 @@ It exposes an OpenAI-style `/v1/audio/speech` endpoint, following `tts-api.txt`.
 
 ## Run
 
+On Windows, double-click `run-vieneu-tts-server.bat`. The first time, it installs uv,
+Python, the packages and an ffmpeg, creates `.env` from `.env.example`, then starts the
+server; later runs just start it.
+
+To start it automatically when you log in, put a **shortcut** to the bat (not a copy: the
+bat runs from its own folder) in the Startup folder: Win+R, `shell:startup`, then move the
+shortcut there. Set the shortcut's Run option to Minimized to keep the window out of the
+way. This starts it at log-in, not at boot; for a server that runs with nobody logged in,
+use a Windows service or a Task Scheduler task set to "Run whether user is logged on or not".
+
+By hand (any OS):
+
 ```sh
 uv sync
 cp .env.example .env      # optional: set TTS_API_KEY, HOST, PORT...
