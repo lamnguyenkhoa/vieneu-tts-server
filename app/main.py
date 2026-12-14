@@ -61,6 +61,7 @@ import uuid
 import wave
 import weakref
 from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -86,6 +87,39 @@ SAMPLE_RATE = 48_000
 # past that (e.g. a CUDA error that poisons the context) the engine reports down and the process needs a restart.
 SCHEDULER_MAX_RESTARTS = max(0, int(os.environ.get("TTS_SCHEDULER_MAX_RESTARTS") or 3))
 SCHEDULER_RESTART_WINDOW = float(os.environ.get("TTS_SCHEDULER_RESTART_WINDOW") or 600)
+# Loading a GPU engine (a LoRA voice, the other device) and rebuilding a stream scheduler capture CUDA graphs. While a
+# graph is being captured, GPU work from any other thread fails with "operation not permitted when stream is capturing",
+# which killed the default engine's scheduler when a LoRA voice loaded during a live request (2026-12-14). gpu_exclusive()
+# stops admitting GPU requests, waits up to this many seconds for running ones to finish, then runs the capture alone.
+GPU_DRAIN_TIMEOUT = float(os.environ.get("TTS_GPU_DRAIN_TIMEOUT") or 120)
+_GPU_OPEN = threading.Event()  # cleared while gpu_exclusive() runs: new GPU requests wait
+_GPU_OPEN.set()
+_GPU_EXCLUSIVE = threading.Lock()
+
+
+@contextmanager
+def gpu_exclusive(what: str):
+    """Run the body with no other GPU synthesis in flight (see GPU_DRAIN_TIMEOUT); 503 if they do not finish in time."""
+    with _GPU_EXCLUSIVE:
+        _GPU_OPEN.clear()
+        held: list = []
+        try:
+            gpu = [e for e in (ENGINES.loaded_engines() if ENGINES is not None else []) if e.kind == "gpu"]
+            deadline = time.monotonic() + GPU_DRAIN_TIMEOUT
+            for eng in gpu:
+                for _ in range(eng.max_concurrency):
+                    if not eng._gate.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                        raise HTTPException(503, f"GPU busy: running speech did not finish within "
+                                                 f"{GPU_DRAIN_TIMEOUT:.0f}s, so cannot {what} now; try again",
+                                            headers={"Retry-After": "10"})
+                    held.append(eng)
+            if gpu:
+                log.info("GPU paused to %s", what)
+            yield
+        finally:
+            for eng in held:
+                eng._gate.release()
+            _GPU_OPEN.set()
 
 
 def _load_dotenv(path: Path) -> None:
@@ -213,18 +247,24 @@ class Engine:
             self.restart_total += 1
             log.warning("%s: stream scheduler died (%s); rebuilding it (%d/%d within %.0fs)", self.label,
                         self.last_error, len(self.restarts), SCHEDULER_MAX_RESTARTS, SCHEDULER_RESTART_WINDOW)
-            tts = self.tts
-            with tts._stream_lock:
-                dead, tts._stream_sched = tts._stream_sched, None
-            if dead is not None:
-                try:
-                    dead.close()
-                except Exception:  # noqa: BLE001 - the thread is already gone; nothing else to free
-                    log.exception("%s: closing the dead stream scheduler failed", self.label)
             try:
-                # Builds the new scheduler (lazily, in infer_stream) and proves it can synthesize.
-                for _ in tts.infer_stream("Xin chào.", apply_watermark=False):
-                    pass
+                with gpu_exclusive(f"rebuild the stream scheduler of {self.label}"):
+                    tts = self.tts
+                    with tts._stream_lock:
+                        dead, tts._stream_sched = tts._stream_sched, None
+                    if dead is not None:
+                        try:
+                            dead.close()
+                        except Exception:  # noqa: BLE001 - the thread is already gone; nothing else to free
+                            log.exception("%s: closing the dead stream scheduler failed", self.label)
+                    # Builds the new scheduler (lazily, in infer_stream) and proves it can synthesize.
+                    for _ in tts.infer_stream("Xin chào.", apply_watermark=False):
+                        pass
+            except HTTPException as e:
+                self.restarts.pop()  # never got the GPU: not a failed rebuild
+                self.restart_total -= 1
+                log.warning("%s: %s", self.label, e.detail)
+                return False
             except Exception as e:  # noqa: BLE001
                 self.last_error = f"{type(e).__name__}: {e}"
                 log.exception("%s: warm-up after rebuilding the stream scheduler failed", self.label)
@@ -236,6 +276,9 @@ class Engine:
         """Take a synthesis slot (429 after the queue timeout); returns its release-once callable."""
         if not self.heal():
             raise HTTPException(503, f"speech engine on {self.label} is down: {self.down_reason or self.last_error}")
+        if self.kind == "gpu" and not _GPU_OPEN.wait(timeout=self.queue_timeout):
+            # A GPU engine is loading or being rebuilt (gpu_exclusive): it captures CUDA graphs and must run alone.
+            raise HTTPException(429, "server busy loading a voice model, try again later", headers={"Retry-After": "5"})
         with self._count_lock:
             self.waiting += 1
         try:
@@ -423,7 +466,11 @@ class Engines:
             if kind not in self._loaded:
                 self._loading.add(kind)
                 try:
-                    eng = Engine(kind)
+                    if kind == "gpu":
+                        with gpu_exclusive("load the GPU model"):
+                            eng = Engine(kind)
+                    else:
+                        eng = Engine(kind)  # ONNX on the CPU: no CUDA graphs, nothing to pause
                     self.store.install(eng)
                     self._loaded[kind] = eng
                 finally:
@@ -477,7 +524,9 @@ class Engines:
                     if not idle:
                         break  # all busy: load one more for now rather than cut a stream off
                     self._unload_lora(idle[0])
-                eng = Engine("gpu", model_dir=self.lora_store.path(sid) / "model", label=f"LoRA '{session['name']}'")
+                label = f"LoRA '{session['name']}'"
+                with gpu_exclusive(f"load {label}"):
+                    eng = Engine("gpu", model_dir=self.lora_store.path(sid) / "model", label=label)
                 self._lora[sid] = eng
             self._lora.move_to_end(sid)
             eng.last_used = time.monotonic()
