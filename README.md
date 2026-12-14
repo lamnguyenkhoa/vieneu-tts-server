@@ -80,7 +80,7 @@ Requests need `Authorization: Bearer <TTS_API_KEY>` when `TTS_API_KEY` is set.
 | GET | `/` | Browser test page: pick a voice, type text, play it streamed (pcm) or as a WAV file |
 | GET | `/lora` | LoRA page: record the sentences one by one (retake any) or import clips with transcripts, then train and try the voice |
 | GET | `/guide` | API guide: endpoints, request fields and copyable curl / Python / JavaScript samples |
-| GET | `/health` | Liveness check with `backend`, `max_streams`, `active`, `waiting`, `sample_rate` (returns 503 while the model loads) |
+| GET | `/health` | Liveness check with `backend`, `max_streams`, `active`, `waiting`, `sample_rate`. Returns 503 while the model loads, and 503 `"status": "down"` with `errors` when a GPU worker thread died and could not be rebuilt (see below) |
 
 `response_format`:
 - `wav` (the default): one complete WAV file with correct RIFF/data sizes.
@@ -131,3 +131,9 @@ The `/lora-auto` page builds a LoRA voice from **one long recording of one speak
 - `TTS_AUTO_MAX_MB` (default 500) caps the upload, and `TTS_AUTO_MAX_MINUTES` (default 120) caps how much of the recording is used.
 - ffmpeg decodes any audio or video format; set `TTS_FFMPEG` when it is not on `PATH`. Without ffmpeg, only WAV, FLAC, OGG and MP3 work.
 - API: `POST /v1/lora/auto` (multipart `file`, `name`, `gender`, `description`) creates the session in status `transcribing`; `GET /v1/lora/sessions/{id}` reports progress under `auto`.
+
+## GPU worker thread recovery
+
+All GPU synthesis runs on one worker thread inside VieNeu (the "stream scheduler"). If that thread hits an error, the library stops it for good, and every request fails with `synthesis failed: stream scheduler is down` while the process keeps running. The server now rebuilds the thread on the next speech request or `/health` call, checks it with a short warm-up synthesis, and logs `stream scheduler died (...)` with the cause. `/health` reports the rebuild count and last error under `scheduler`.
+
+A CUDA error that breaks the GPU context makes every rebuild die again. After `TTS_SCHEDULER_MAX_RESTARTS` rebuilds (default 3) within `TTS_SCHEDULER_RESTART_WINDOW` seconds (default 600), the engine is marked down: speech requests and `/health` return 503, and the process must be restarted. A watchdog that restarts the service when `/health` returns 503 covers that case.

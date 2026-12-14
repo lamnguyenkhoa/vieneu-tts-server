@@ -81,6 +81,11 @@ log = logging.getLogger("tts-server")
 
 MODEL_ID = "vieneu-v3-turbo"
 SAMPLE_RATE = 48_000
+# VieNeu's GPU stream scheduler is one worker thread; when it dies every synthesis fails with "stream scheduler
+# is down" and the library never rebuilds it. Engine.heal() rebuilds it at most this many times per window:
+# past that (e.g. a CUDA error that poisons the context) the engine reports down and the process needs a restart.
+SCHEDULER_MAX_RESTARTS = max(0, int(os.environ.get("TTS_SCHEDULER_MAX_RESTARTS") or 3))
+SCHEDULER_RESTART_WINDOW = float(os.environ.get("TTS_SCHEDULER_RESTART_WINDOW") or 600)
 
 
 def _load_dotenv(path: Path) -> None:
@@ -161,6 +166,12 @@ class Engine:
         self._count_lock = threading.Lock()
         self.active = 0
         self.waiting = 0
+        # Stream scheduler watchdog (see heal()): rebuild times, last error, and why the engine is down for good.
+        self._heal_lock = threading.Lock()
+        self.restarts: list[float] = []
+        self.restart_total = 0
+        self.last_error: Optional[str] = None
+        self.down_reason: Optional[str] = None
 
         # Warm-up so the first client does not pay for graph capture / ONNX load.
         for _ in self.tts.infer_stream("Xin chào.", apply_watermark=False):
@@ -168,8 +179,63 @@ class Engine:
         log.info("%s ready in %.1fs: device=%s concurrency=%d", label or kind.upper(),
                  time.perf_counter() - t, self.device, self.max_concurrency)
 
+    def scheduler_error(self) -> Optional[BaseException]:
+        """The exception that killed VieNeu's GPU stream scheduler, or None (alive, not built yet, or CPU)."""
+        sched = getattr(self.tts, "_stream_sched", None)
+        return getattr(sched, "_error", None) if sched is not None else None
+
+    def heal(self) -> bool:
+        """Rebuild a dead stream scheduler. True = usable; False = down (see ``down_reason`` / ``last_error``).
+
+        The rebuilt scheduler is checked with a short warm-up synthesis. At most SCHEDULER_MAX_RESTARTS rebuilds per
+        SCHEDULER_RESTART_WINDOW seconds; past that ``down_reason`` is set for good and /health answers 503, so a
+        watchdog can restart the process.
+        """
+        if self.down_reason:
+            return False
+        if self.scheduler_error() is None:
+            return True
+        with self._heal_lock:
+            err = self.scheduler_error()
+            if err is None:
+                return True  # another request rebuilt it while this one waited
+            if self.down_reason:
+                return False
+            self.last_error = f"{type(err).__name__}: {err}"
+            now = time.monotonic()
+            self.restarts = [t for t in self.restarts if now - t < SCHEDULER_RESTART_WINDOW]
+            if len(self.restarts) >= SCHEDULER_MAX_RESTARTS:
+                self.down_reason = (f"stream scheduler died {len(self.restarts) + 1} times within "
+                                    f"{SCHEDULER_RESTART_WINDOW:.0f}s (last: {self.last_error}); restart the server")
+                log.error("%s: %s", self.label, self.down_reason)
+                return False
+            self.restarts.append(now)
+            self.restart_total += 1
+            log.warning("%s: stream scheduler died (%s); rebuilding it (%d/%d within %.0fs)", self.label,
+                        self.last_error, len(self.restarts), SCHEDULER_MAX_RESTARTS, SCHEDULER_RESTART_WINDOW)
+            tts = self.tts
+            with tts._stream_lock:
+                dead, tts._stream_sched = tts._stream_sched, None
+            if dead is not None:
+                try:
+                    dead.close()
+                except Exception:  # noqa: BLE001 - the thread is already gone; nothing else to free
+                    log.exception("%s: closing the dead stream scheduler failed", self.label)
+            try:
+                # Builds the new scheduler (lazily, in infer_stream) and proves it can synthesize.
+                for _ in tts.infer_stream("Xin chào.", apply_watermark=False):
+                    pass
+            except Exception as e:  # noqa: BLE001
+                self.last_error = f"{type(e).__name__}: {e}"
+                log.exception("%s: warm-up after rebuilding the stream scheduler failed", self.label)
+                return False  # the next call counts another rebuild, up to the limit
+            log.info("%s: stream scheduler rebuilt", self.label)
+            return True
+
     def acquire(self):
         """Take a synthesis slot (429 after the queue timeout); returns its release-once callable."""
+        if not self.heal():
+            raise HTTPException(503, f"speech engine on {self.label} is down: {self.down_reason or self.last_error}")
         with self._count_lock:
             self.waiting += 1
         try:
@@ -484,6 +550,9 @@ class Engines:
                     "max_concurrency": eng.max_concurrency if eng else None,
                     "active": eng.active if eng else 0, "waiting": eng.waiting if eng else 0}
         return {"gpu": one("gpu"), "cpu": one("cpu")}
+
+    def loaded_engines(self) -> list[Engine]:
+        return list(self._loaded.values()) + list(self._lora.values())
 
     def lora_status(self) -> dict:
         return {"loaded": [e.label for e in list(self._lora.values())], "max_loaded": self.lora_max_loaded}
@@ -1076,11 +1145,23 @@ def health():
     if ENGINES is None:
         return JSONResponse({"status": "loading"}, status_code=503)
     primary = ENGINES.primary()
+    # A model can be loaded while its GPU stream scheduler is dead: then every synthesis fails. heal() rebuilds it
+    # (so a watchdog polling /health also repairs an idle server); an engine it cannot repair makes this a 503.
+    down = {eng.label: eng.down_reason or eng.last_error or "stream scheduler is down"
+            for eng in ENGINES.loaded_engines() if not eng.heal()}
+    scheduler = {eng.label: {"restarts": eng.restart_total, "last_error": eng.last_error}
+                 for eng in ENGINES.loaded_engines() if eng.restart_total or eng.last_error}
     # backend / max_streams / active / waiting: the old build's fields, for the default device.
-    return {"status": "ok", "backend": primary.backend, "max_streams": primary.max_concurrency,
+    body = {"status": "down" if down else "ok", "backend": primary.backend, "max_streams": primary.max_concurrency,
             "active": primary.active, "waiting": primary.waiting, "sample_rate": SAMPLE_RATE,
             "device": primary.device, "default_device": ENGINES.default, "devices": ENGINES.status(),
             "lora": ENGINES.lora_status()}
+    if scheduler:
+        body["scheduler"] = scheduler
+    if down:
+        body["errors"] = down
+        return JSONResponse(body, status_code=503)
+    return body
 
 
 def main() -> None:
