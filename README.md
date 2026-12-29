@@ -18,8 +18,9 @@ use a Windows service or a Task Scheduler task set to "Run whether user is logge
 ### Watchdog (Windows)
 
 To keep the server running unattended, double-click `start-watchdog-vieneu.bat` instead. It
-installs everything on the first run, then runs the server in the background, with no window.
-`stop-watchdog-vieneu.bat` stops both. The watchdog restarts the server when:
+installs everything on the first run, then runs the server in the background. Its window stays
+open to show the watchdog's status; closing it doesn't stop anything.
+`stop-watchdog-vieneu.bat` stops the watchdog and the server. The watchdog restarts the server when:
 
 - it crashes or someone closes it: at once, then after 5 to 60 s if it keeps failing to start;
 - `/health` reports an error three times in a row, e.g. a GPU worker that could not be rebuilt
