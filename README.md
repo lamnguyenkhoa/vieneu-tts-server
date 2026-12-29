@@ -15,6 +15,24 @@ shortcut there. Set the shortcut's Run option to Minimized to keep the window ou
 way. This starts it at log-in, not at boot; for a server that runs with nobody logged in,
 use a Windows service or a Task Scheduler task set to "Run whether user is logged on or not".
 
+### Watchdog (Windows)
+
+To keep the server running unattended, double-click `start-watchdog-vieneu.bat` instead. It
+installs everything on the first run, then runs the server in the background, with no window.
+`stop-watchdog-vieneu.bat` stops both. The watchdog restarts the server when:
+
+- it crashes or someone closes it: at once, then after 5 to 60 s if it keeps failing to start;
+- `/health` reports an error three times in a row, e.g. a GPU worker that could not be rebuilt
+  (see [GPU worker thread recovery](#gpu-worker-thread-recovery));
+- `/health` gives no answer for `TTS_GPU_DRAIN_TIMEOUT` + 60 seconds (180 by default). It is
+  this long because `/health` may be rebuilding the GPU worker.
+
+Restarts are listed in `watchdog.log`; the server's own output goes to `server.log`. After
+changing `.env`, run stop, then start. A restart also ends any LoRA training in progress; start
+that training again from its page. To run the watchdog at log-in, make the Startup shortcut above point to
+`start-watchdog-vieneu.bat`. Don't run `run-vieneu-tts-server.bat` at the same time: the
+watchdog waits while another program uses the port.
+
 By hand (any OS):
 
 ```sh
@@ -47,7 +65,8 @@ internet:
    (not `C:\Program Files`: the server writes `data\` there).
 2. Optional: copy `.env.example` to `.env` and edit it (`HOST=0.0.0.0` to serve the
    network, then also set `TTS_API_KEY`).
-3. Double-click `run-vieneu-tts-server.bat`.
+3. Double-click `run-vieneu-tts-server.bat`, or `start-watchdog-vieneu.bat` to run it in the
+   background and restart it when it fails.
 
 GPU: install an NVIDIA driver that supports CUDA 12.8 (R570 or newer; RTX 50xx needs
 it anyway). The CUDA libraries come with the bundle. Without a usable GPU,
@@ -136,6 +155,6 @@ The `/lora-auto` page builds a LoRA voice from **one long recording of one speak
 
 All GPU synthesis runs on one worker thread inside VieNeu (the "stream scheduler"). If that thread hits an error, the library stops it for good, and every request fails with `synthesis failed: stream scheduler is down` while the process keeps running. The server now rebuilds the thread on the next speech request or `/health` call, checks it with a short warm-up synthesis, and logs `stream scheduler died (...)` with the cause. `/health` reports the rebuild count and last error under `scheduler`.
 
-A CUDA error that breaks the GPU context makes every rebuild die again. After `TTS_SCHEDULER_MAX_RESTARTS` rebuilds (default 3) within `TTS_SCHEDULER_RESTART_WINDOW` seconds (default 600), the engine is marked down: speech requests and `/health` return 503, and the process must be restarted. A watchdog that restarts the service when `/health` returns 503 covers that case.
+A CUDA error that breaks the GPU context makes every rebuild die again. After `TTS_SCHEDULER_MAX_RESTARTS` rebuilds (default 3) within `TTS_SCHEDULER_RESTART_WINDOW` seconds (default 600), the engine is marked down: speech requests and `/health` return 503, and the process must be restarted. The [watchdog](#watchdog-windows) does that.
 
 Loading a GPU model records CUDA graphs. That covers the first request for a LoRA voice, the first request for the other device, and the rebuild above. While graphs are being recorded, GPU work in any other thread fails with `CUDA error: operation not permitted when stream is capturing`. That error used to kill the default voice's worker thread whenever someone picked a LoRA voice during a live request. The server now pauses GPU speech for these loads: new requests wait, and running ones finish, up to `TTS_GPU_DRAIN_TIMEOUT` seconds (default 120). The load then runs alone, and speech resumes. If running requests don't finish in time, that load answers 503 and the running requests are left alone. LoRA training is not paused, so avoid loading a LoRA voice while training runs.

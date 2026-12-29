@@ -2,6 +2,8 @@
 setlocal
 rem One click: installs everything on the first run (uv, Python, packages, ffmpeg, .env),
 rem then starts the server. Later runs only check for updates and start.
+rem "run-vieneu-tts-server.bat setup" installs everything, then exits without starting the
+rem server; start-watchdog-vieneu.bat uses it.
 rem To start it when you log in, put a shortcut to this file (not a copy) in the
 rem folder that "shell:startup" opens (Win+R, shell:startup). Set the shortcut's
 rem Run option to Minimized to keep the window out of the way.
@@ -46,12 +48,13 @@ rem 4. Python and packages (the first run downloads several GB; later runs take 
 echo [4/5] Installing dependencies...
 uv sync --frozen
 if errorlevel 1 goto :error
+if /i "%~1"=="setup" exit /b 0
 
 rem 5. Start. imageio-ffmpeg brings an ffmpeg binary, so uploads in any format (M4A, WebM...)
 rem decode without a system ffmpeg. Model weights download from Hugging Face on the first start.
 rem The server reads .env itself; variables already set in the environment take precedence.
 echo [5/5] Starting server (first start downloads the model)...
-uv run --frozen --with imageio-ffmpeg==0.6.0 python -m app.main
+uv run --frozen python -m app.main
 if errorlevel 1 goto :error
 goto :eof
 

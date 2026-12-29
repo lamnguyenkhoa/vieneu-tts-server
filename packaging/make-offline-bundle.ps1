@@ -72,9 +72,6 @@ Invoke-Checked uv @("export", "--frozen", "--no-dev", "--no-emit-project", "--no
 Invoke-Checked uv @("pip", "install", "--python", $py, "--link-mode", "copy",
                     "--extra-index-url", $cudaIndex, "--index-strategy", "unsafe-best-match", "-r", $req)
 Remove-Item -Force $req
-# ffmpeg for decoding uploads in any format: the app falls back to imageio-ffmpeg's binary
-# when there is no ffmpeg on PATH and TTS_FFMPEG is empty.
-Invoke-Checked uv @("pip", "install", "--python", $py, "--link-mode", "copy", "imageio-ffmpeg==0.6.0")
 
 # 4. Models: download into the staging cache, then copy real files (no symlinks, no blobs)
 #    into the bundle. Offline lookups only read refs\ and snapshots\.
@@ -89,7 +86,8 @@ Copy-Tree (Join-Path $hfStaging "hub") (Join-Path $out "hf-cache\hub") @("blobs"
 
 # 5. Copy the app. .env stays behind: it belongs to this machine.
 Copy-Tree (Join-Path $root "app") (Join-Path $out "app")
-foreach ($f in @("README.md", ".env.example")) { Copy-Item $f $out }
+foreach ($f in @("README.md", ".env.example",
+    "start-watchdog-vieneu.bat", "stop-watchdog-vieneu.bat", "watchdog-vieneu.ps1")) { Copy-Item $f $out }
 if ($IncludeData -and (Test-Path "data")) { Copy-Tree (Join-Path $root "data") (Join-Path $out "data") }
 Copy-Item (Join-Path $PSScriptRoot "offline-run-vieneu-tts-server.bat") (Join-Path $out "run-vieneu-tts-server.bat")
 

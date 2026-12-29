@@ -13,6 +13,8 @@ dependencies = [
     # which breaks the CPU model; upstream VieNeu-TTS locks 1.24.4.
     "onnxruntime>=1.24,<1.25",
     "peft>=0.13",
+    # Brings an ffmpeg binary, used when TTS_FFMPEG is empty and there is no ffmpeg on PATH.
+    "imageio-ffmpeg==0.6.0",
 ]
 
 [tool.uv]
